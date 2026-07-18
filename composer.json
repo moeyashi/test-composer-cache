@@ -1,0 +1,12 @@
+{
+    "name": "test/composer-cache-verify",
+    "require": {
+        "nunomaduro/collision": "^8.0",
+        "larastan/larastan": "^2.9",
+        "illuminate/support": "^11.0"
+    },
+    "config": {
+        "allow-plugins": { "*": true },
+        "platform": { "php": "8.3.0" }
+    }
+}

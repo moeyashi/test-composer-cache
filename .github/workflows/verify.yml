@@ -1,0 +1,144 @@
+name: verify
+
+on: push
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # 核心1・2: Before(vendorキャッシュ) と After(COMPOSER_CACHE_DIRキャッシュ) の対比
+  own-cache-matrix:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [before-vendor, after-cachedir]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          tools: composer:2.9.3
+
+      # Before: 展開済み vendor をキャッシュ
+      - name: Cache vendor (before)
+        if: matrix.mode == 'before-vendor'
+        id: cache-before
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: ${{ runner.os }}-e2e1-before-vendor-${{ hashFiles('composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-e2e1-before-vendor-
+
+      # After: ダウンロードキャッシュ(COMPOSER_CACHE_DIR)をキャッシュ、vendorはキャッシュしない
+      - name: Cache composer-cache-dir (after)
+        if: matrix.mode == 'after-cachedir'
+        id: cache-after
+        uses: actions/cache@v4
+        with:
+          path: /tmp/composer-cache
+          key: ${{ runner.os }}-e2e1-composer-v1-${{ hashFiles('composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-e2e1-composer-v1-
+
+      # after のみ vendor を消して fresh 展開を保証（before は消さない＝Nothing to install の証拠を残す）
+      - name: Remove vendor (after only)
+        if: matrix.mode == 'after-cachedir'
+        run: rm -rf vendor
+
+      # after のみ: install 直前に marker と計測（mtimeマーカー方式の起点）
+      - name: Pre-install measure (after only)
+        if: matrix.mode == 'after-cachedir'
+        run: |
+          touch /tmp/cache-marker
+          echo "cache-dir-size-before=$(du -sh /tmp/composer-cache 2>/dev/null | cut -f1 || echo empty)"
+          echo "files-count-before=$(find /tmp/composer-cache/files -type f 2>/dev/null | wc -l | tr -d ' ')"
+          ls vendor >/dev/null 2>&1 && echo "vendor=present" || echo "vendor=absent"
+
+      - name: Install (before)
+        if: matrix.mode == 'before-vendor'
+        run: |
+          START=$(date +%s)
+          composer install --no-interaction --no-progress --prefer-dist -vv --no-ansi 2>&1 | tee install.log
+          echo "elapsed=$(( $(date +%s) - START ))s"
+
+      - name: Install (after)
+        if: matrix.mode == 'after-cachedir'
+        env:
+          COMPOSER_CACHE_DIR: /tmp/composer-cache
+        run: |
+          START=$(date +%s)
+          composer install --no-interaction --no-progress --prefer-dist -vv --no-ansi 2>&1 | tee install.log
+          echo "elapsed=$(( $(date +%s) - START ))s"
+
+      - name: Assert
+        run: |
+          echo "=== mode=${{ matrix.mode }} ==="
+          echo "cache-hit(before)=${{ steps.cache-before.outputs.cache-hit }}"
+          echo "cache-hit(after)=${{ steps.cache-after.outputs.cache-hit }}"
+          grep -E "Package operations: [0-9]+ install|Nothing to install" install.log || true
+          echo "from-cache-count=$(grep -c 'from cache' install.log || true)"
+          echo "downloading-count=$(grep -c 'Downloading' install.log || true)"
+          if [ "${{ matrix.mode }}" = "after-cachedir" ]; then
+            echo "files-newer-marker=$(find /tmp/composer-cache/files -type f -newer /tmp/cache-marker 2>/dev/null | wc -l | tr -d ' ')"
+            echo "cache-dir-size-after=$(du -sh /tmp/composer-cache 2>/dev/null | cut -f1 || echo empty)"
+          fi
+
+  # 核心4: 2つのキャッシュブロック(own / sub)が別 key・別 path で競合なく保存/復元される
+  own-and-sub:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          tools: composer:2.9.3
+
+      - name: Cache own
+        id: cache-own
+        uses: actions/cache@v4
+        with:
+          path: /tmp/composer-cache
+          key: ${{ runner.os }}-e2e1-composer-jobB-v1-${{ hashFiles('composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-e2e1-composer-jobB-v1-
+
+      - name: Cache sub
+        id: cache-sub
+        uses: actions/cache@v4
+        with:
+          path: /tmp/composer-cache-sub
+          key: ${{ runner.os }}-e2e1-composer-sub-v1-${{ hashFiles('sub/composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-e2e1-composer-sub-v1-
+
+      - name: Install own
+        env:
+          COMPOSER_CACHE_DIR: /tmp/composer-cache
+        run: |
+          rm -rf vendor
+          composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Install sub
+        working-directory: ./sub
+        env:
+          COMPOSER_CACHE_DIR: /tmp/composer-cache-sub
+        run: |
+          rm -rf vendor
+          composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Assert
+        run: |
+          echo "cache-own-hit=${{ steps.cache-own.outputs.cache-hit }}"
+          echo "cache-sub-hit=${{ steps.cache-sub.outputs.cache-hit }}"
+          echo "own files=$(find /tmp/composer-cache/files -type f 2>/dev/null | wc -l | tr -d ' ')"
+          echo "sub files=$(find /tmp/composer-cache-sub/files -type f 2>/dev/null | wc -l | tr -d ' ')"
+          du -sh /tmp/composer-cache /tmp/composer-cache-sub 2>/dev/null || true
+          # 取り違え検出: sub 固有パッケージ(phpdotenv)が own 側 cache に混入していないこと
+          echo "phpdotenv-in-own(expect 0)=$(find /tmp/composer-cache/files -ipath '*phpdotenv*' 2>/dev/null | wc -l | tr -d ' ')"
+          echo "phpdotenv-in-sub(expect >=1)=$(find /tmp/composer-cache-sub/files -ipath '*phpdotenv*' 2>/dev/null | wc -l | tr -d ' ')"
